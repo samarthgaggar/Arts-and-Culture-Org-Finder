@@ -2,6 +2,26 @@ let currentResults = [];
 let currentSortColumn = null;
 let currentSortDirection = 'asc';
 let elements = {};
+let searchInProgress = false;
+let searchVersion = 0;
+let lastGeocodeRequest = 0;
+const geocodeCache = new Map();
+
+// Keep a slow map service from leaving the search button disabled forever.
+async function fetchJson(url, options = {}, timeoutMs = 15000) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const response = await fetch(url, { ...options, signal: controller.signal });
+        if (!response.ok) throw new Error(`Could not reach the service (HTTP ${response.status}). Please try again shortly.`);
+        return await response.json();
+    } catch (error) {
+        if (error.name === 'AbortError') throw new Error('The request timed out. Please try again or use a smaller radius.');
+        throw error;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
 
 // Initialize app
 document.addEventListener('DOMContentLoaded', () => {
@@ -32,6 +52,7 @@ function initializeApp() {
     });
 
     setupEventListeners();
+    setupSortableHeaders();
     updateRadiusDisplay();
     
     console.log('App initialized successfully');
@@ -85,6 +106,7 @@ function updateRadiusDisplay() {
 }
 
 async function handleSearch() {
+    if (searchInProgress) return;
     console.log('handleSearch called');
     
     const location = elements.locationInput?.value?.trim();
@@ -96,6 +118,8 @@ async function handleSearch() {
         return;
     }
 
+    searchInProgress = true;
+    const version = ++searchVersion;
     try {
         showLoading('Finding location...');
         hideError();
@@ -113,36 +137,44 @@ async function handleSearch() {
         
         currentResults = organizations;
         displayResults(currentResults);
+        // Show the useful part first; contact-page checks can finish later.
+        void processContactPagesFast(organizations, version).catch(error => {
+            console.warn('Contact lookup failed:', error.message);
+        });
         
     } catch (error) {
         console.error('Search error:', error);
         showError(error.message || 'Search failed. Please try again.');
     } finally {
+        searchInProgress = false;
         hideLoading();
     }
 }
 
 async function geocodeLocation(location) {
-    try {
-        const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(location)}&limit=1`;
-        
-        const response = await fetch(url);
-        if (!response.ok) throw new Error('Geocoding failed');
-        
-        const data = await response.json();
-        if (!data || data.length === 0) {
-            throw new Error('Location not found. Please try a different search term.');
-        }
-        
-        return {
-            lat: parseFloat(data[0].lat),
-            lon: parseFloat(data[0].lon),
-            display_name: data[0].display_name
-        };
-    } catch (error) {
-        console.error('Geocoding error:', error);
-        throw new Error('Failed to find location. Please try again.');
+    const key = location.toLowerCase().trim();
+    if (geocodeCache.has(key)) return geocodeCache.get(key);
+
+    // Nominatim asks clients to stay under one request per second.
+    const waitMs = 1000 - (Date.now() - lastGeocodeRequest);
+    if (waitMs > 0) await sleep(waitMs);
+
+    lastGeocodeRequest = Date.now();
+    const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(location)}&limit=1`;
+    const data = await fetchJson(url);
+    if (!Array.isArray(data) || data.length === 0) {
+        throw new Error('Location not found. Please try a city, state, or more complete address.');
     }
+    const coords = {
+        lat: Number(data[0].lat),
+        lon: Number(data[0].lon),
+        display_name: data[0].display_name
+    };
+    if (!Number.isFinite(coords.lat) || !Number.isFinite(coords.lon)) {
+        throw new Error('The location service returned invalid coordinates. Please try again.');
+    }
+    geocodeCache.set(key, coords);
+    return coords;
 }
 
 // Fast contact page finder using CORS proxy
@@ -155,20 +187,7 @@ async function findContactPageFast(website) {
         // Use AllOrigins CORS proxy to fetch the page content
         const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(baseUrl)}`;
         
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 4000); // 4 second timeout
-        
-        const response = await fetch(proxyUrl, {
-            signal: controller.signal
-        });
-        
-        clearTimeout(timeoutId);
-        
-        if (!response.ok) {
-            throw new Error('Failed to fetch page');
-        }
-        
-        const data = await response.json();
+        const data = await fetchJson(proxyUrl, {}, 4000);
         const htmlContent = data.contents;
         
         if (!htmlContent) {
@@ -303,26 +322,22 @@ function isValidContactUrl(url, linkText) {
     }
 }
 
-// Fast batch processing with concurrent requests
-async function processContactPagesFast(organizations) {
-    const orgsWithWebsites = organizations.filter(org => org.website && !org.contactPage);
+// Do this after the table is visible so a few slow websites do not hold up a search.
+async function processContactPagesFast(organizations, version = searchVersion) {
+    const orgsWithWebsites = organizations.filter(org => org.website && !org.email && !org.contactPage);
     
     if (orgsWithWebsites.length === 0) {
         return organizations;
     }
     
     console.log(`Finding contact pages for ${orgsWithWebsites.length} organizations...`);
-    updateLoadingMessage(`Finding contact pages... (0/${orgsWithWebsites.length})`);
-    
-    // Process in larger concurrent batches for speed
     const batchSize = 8;
-    let processed = 0;
     
     for (let i = 0; i < orgsWithWebsites.length; i += batchSize) {
+        if (version !== searchVersion) return organizations;
         const batch = orgsWithWebsites.slice(i, i + batchSize);
         
-        // Process batch concurrently
-        const promises = batch.map(async (org) => {
+        await Promise.allSettled(batch.map(async (org) => {
             try {
                 const contactPage = await findContactPageFast(org.website);
                 if (contactPage) {
@@ -332,15 +347,15 @@ async function processContactPagesFast(organizations) {
             } catch (error) {
                 console.warn(`Failed to find contact for ${org.name}:`, error.message);
             }
-            return org;
-        });
+        }));
         
-        await Promise.allSettled(promises);
+        if (version !== searchVersion) return organizations;
+        if (currentSortColumn) {
+            renderSortedResults(currentSortColumn);
+        } else {
+            updateTableBody(currentResults);
+        }
         
-        processed += batch.length;
-        updateLoadingMessage(`Finding contact pages... (${processed}/${orgsWithWebsites.length})`);
-        
-        // Small delay between batches to be respectful
         if (i + batchSize < orgsWithWebsites.length) {
             await new Promise(resolve => setTimeout(resolve, 100));
         }
@@ -353,243 +368,162 @@ async function searchCulturalOrganizations(coords, radiusMeters) {
     const query = `
         [out:json][timeout:30];
         (
+            // nwr includes nodes, ways, and relations, so venues mapped as areas still show up.
+            nwr["shop"~"^(art|craft|musical_instrument|music|books|antiques)$"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"~"^(cinema|music_venue|concert_hall|events_venue)$"](around:${radiusMeters},${coords.lat},${coords.lon});
             // Museums and galleries
-            node["tourism"="museum"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["tourism"="museum"](around:${radiusMeters},${coords.lat},${coords.lon});
-
-            node["tourism"="gallery"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["tourism"="gallery"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["tourism"="museum"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["tourism"="gallery"](around:${radiusMeters},${coords.lat},${coords.lon});
 
             // Arts and cultural centers
-            node["amenity"="arts_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="arts_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-
-            node["amenity"="theatre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="theatre"](around:${radiusMeters},${coords.lat},${coords.lon});
-
-            node["amenity"="library"]["library:type"!="academic"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="library"]["library:type"!="academic"](around:${radiusMeters},${coords.lat},${coords.lon});
-
-            node["amenity"="community_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="community_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="arts_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="theatre"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="library"]["library:type"!="academic"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="community_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
 
             // Botanical gardens and specialized gardens
-            node["leisure"="botanical_garden"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["leisure"="botanical_garden"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["garden:type"="botanical"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["garden:type"="botanical"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["garden:type"="rose"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["garden:type"="rose"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["garden:type"="japanese"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["garden:type"="japanese"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["garden:type"="herb"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["garden:type"="herb"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["garden:type"="sculpture"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["garden:type"="sculpture"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["leisure"="garden"]["garden:type"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["leisure"="garden"]["garden:type"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["leisure"="botanical_garden"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["garden:type"="botanical"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["garden:type"="rose"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["garden:type"="japanese"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["garden:type"="herb"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["garden:type"="sculpture"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["leisure"="garden"]["garden:type"](around:${radiusMeters},${coords.lat},${coords.lon});
             
             // Nature centers and wildlife facilities
-            node["tourism"="zoo"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["tourism"="zoo"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["tourism"="aquarium"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["tourism"="aquarium"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["leisure"="nature_reserve"]["visitor_centre"="yes"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["leisure"="nature_reserve"]["visitor_centre"="yes"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["amenity"="visitor_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="visitor_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["information"="visitor_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["information"="visitor_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["leisure"="wildlife_hide"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["leisure"="wildlife_hide"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["tourism"="zoo"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["tourism"="aquarium"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["leisure"="nature_reserve"]["visitor_centre"="yes"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="visitor_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["information"="visitor_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["leisure"="wildlife_hide"](around:${radiusMeters},${coords.lat},${coords.lon});
             
             // Arboretums and tree collections
-            node["landuse"="arboretum"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["landuse"="arboretum"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["leisure"="arboretum"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["leisure"="arboretum"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["landuse"="arboretum"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["leisure"="arboretum"](around:${radiusMeters},${coords.lat},${coords.lon});
             
             // Conservatories and greenhouses
-            node["building"="conservatory"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["building"="conservatory"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["greenhouse"="yes"]["tourism"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["greenhouse"="yes"]["tourism"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["building"="conservatory"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["greenhouse"="yes"]["tourism"](around:${radiusMeters},${coords.lat},${coords.lon});
             
             // Managed parks with facilities
-            node["leisure"="park"]["operator"]["website"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["leisure"="park"]["operator"]["website"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["leisure"="park"]["tourism"="attraction"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["leisure"="park"]["tourism"="attraction"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["leisure"="park"]["operator"]["website"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["leisure"="park"]["tourism"="attraction"](around:${radiusMeters},${coords.lat},${coords.lon});
             
             // Environmental education centers
-            node["amenity"="education_centre"]["education:type"="environmental"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="education_centre"]["education:type"="environmental"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["amenity"="education_centre"]["education:type"="nature"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="education_centre"]["education:type"="nature"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="education_centre"]["education:type"="environmental"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="education_centre"]["education:type"="nature"](around:${radiusMeters},${coords.lat},${coords.lon});
             
             // Observatory and planetarium
-            node["man_made"="observatory"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["man_made"="observatory"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["amenity"="planetarium"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="planetarium"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["man_made"="observatory"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="planetarium"](around:${radiusMeters},${coords.lat},${coords.lon});
             
             // Health and wellness
-            node["leisure"="spa"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["leisure"="spa"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["amenity"="spa"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="spa"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["leisure"="yoga"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["leisure"="yoga"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["sport"="yoga"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["sport"="yoga"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["sport"="pilates"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["sport"="pilates"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["leisure"="dance"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["leisure"="dance"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["leisure"="spa"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="spa"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["leisure"="yoga"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["sport"="yoga"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["sport"="pilates"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["leisure"="dance"](around:${radiusMeters},${coords.lat},${coords.lon});
             
             // Cultural facilities
-            node["amenity"="cultural_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="cultural_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["amenity"="exhibition_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="exhibition_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="cultural_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="exhibition_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
             
             // Historic sites
-            node["historic"="museum"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["historic"="museum"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["tourism"="attraction"]["historic"="yes"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["tourism"="attraction"]["historic"="yes"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["historic"="museum"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["tourism"="attraction"]["historic"="yes"](around:${radiusMeters},${coords.lat},${coords.lon});
             
             // Creative spaces
-            node["craft"~"pottery|artist"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["craft"~"pottery|artist"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            node["amenity"="workshop"]["workshop:type"~"art|craft|pottery"](around:${radiusMeters},${coords.lat},${coords.lon});
-            way["amenity"="workshop"]["workshop:type"~"art|craft|pottery"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["craft"~"pottery|artist"](around:${radiusMeters},${coords.lat},${coords.lon});
+            nwr["amenity"="workshop"]["workshop:type"~"art|craft|pottery"](around:${radiusMeters},${coords.lat},${coords.lon});
         );
-        out body;
-        >;
-        out skel qt;
+        out center tags;
     `;
     
-    try {
-        const response = await fetch('https://overpass-api.de/api/interpreter', {
-            method: 'POST',
-            body: 'data=' + encodeURIComponent(query),
-            headers: {
-                'Content-Type': 'application/x-www-form-urlencoded'
+    const endpoints = [
+        'https://overpass-api.de/api/interpreter',
+        'https://overpass.kumi.systems/api/interpreter'
+    ];
+    let data;
+    let lastError;
+
+    for (const endpoint of endpoints) {
+        try {
+            data = await fetchJson(endpoint, {
+                method: 'POST',
+                body: 'data=' + encodeURIComponent(query),
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+            }, 40000);
+            if (data.remark || !Array.isArray(data.elements)) {
+                throw new Error('The places service could not complete this search. Try a smaller radius.');
             }
-        });
-        
-        if (!response.ok) {
-            throw new Error('Failed to search organizations');
+            break;
+        } catch (error) {
+            lastError = error;
+            data = null;
+            updateLoadingMessage('Trying another places service...');
         }
-        
-        const data = await response.json();
-        const organizations = [];
-        const seen = new Set();
-        
-        // Process results
-        data.elements?.forEach(element => {
-            if (!element.tags || !element.tags.name) return;
-            
-            const name = element.tags.name;
-            const key = name.toLowerCase().trim();
-            
-            // Skip duplicates and excluded types
-            if (seen.has(key) || isExcluded(element.tags, name)) return;
-            seen.add(key);
-            
-            // Extract organization data
-            const website = extractWebsite(element.tags);
-            const org = {
-                name: name,
-                type: getOrgType(element.tags),
-                website: website,
-                email: extractEmail(element.tags),
-                phone: extractPhone(element.tags),
-                contactPage: '', // Will be populated by fast detection
-                address: extractAddress(element.tags),
-                lat: element.lat || element.center?.lat,
-                lon: element.lon || element.center?.lon
-            };
-            
-            organizations.push(org);
-        });
-        
-        // Fast contact page detection
-        updateLoadingMessage('Finding contact pages...');
-        const orgsWithContactPages = await processContactPagesFast(organizations);
-        
-        return orgsWithContactPages;
-        
-    } catch (error) {
-        console.error('Search error:', error);
-        throw new Error('Failed to search for organizations. Please try again.');
     }
+    if (!data) throw lastError;
+
+    const organizations = [];
+    const seen = new Set();
+
+    data.elements.forEach(element => {
+        if (!element.tags?.name) return;
+
+        const { tags } = element;
+        const name = tags.name;
+        const key = name.toLowerCase().trim();
+        if (seen.has(key) || isExcluded(tags, name)) return;
+
+        seen.add(key);
+        organizations.push({
+            name,
+            type: getOrgType(tags),
+            website: extractWebsite(tags),
+            email: extractEmail(tags),
+            phone: extractPhone(tags),
+            contactPage: '',
+            address: extractAddress(tags),
+            lat: element.lat ?? element.center?.lat,
+            lon: element.lon ?? element.center?.lon
+        });
+    });
+
+    return organizations;
 }
 
 function isExcluded(tags, name) {
     const excludedAmenities = [
         'university', 'college', 'school', 'kindergarten', 'music_school',
         'conference_centre', 'shop', 'marketplace', 'supermarket', 'mall',
-        'concert_hall', 'music_venue', 'events_venue', 'dojo'
+        'dojo'
     ];
 
     const excludedWords = [
         'university', 'college', 'school', 'academy', 'institute', 'campus',
-        'student', 'retail', 'shop', 'store', 'boutique', 'mall', 'market',
-        'concert', 'symphony', 'philharmonic'
+        'student'
     ];
 
-    // Check amenity type
     if (excludedAmenities.includes(tags.amenity)) return true;
 
-    // Check if it's a shop
-    if (tags.shop) return true;
+    if (tags.shop && !['art', 'craft', 'musical_instrument', 'music', 'books', 'antiques'].includes(tags.shop)) return true;
 
-    // Check building type
-    if (tags.building === 'university' || tags.building === 'college' || tags.building === 'retail') return true;
+    if (tags.building === 'university' || tags.building === 'college') return true;
 
-    // Check name
     const nameLower = name.toLowerCase();
-    if (excludedWords.some(word => nameLower.includes(word))) return true;
+    if (excludedWords.some(word => new RegExp(`\\b${word}\\b`).test(nameLower))) return true;
 
-    // Check if it's a library at a school
     if (tags.amenity === 'library' && tags['library:type'] === 'academic') return true;
 
-    // Exclude generic parks without facilities - but allow managed parks with operators/websites
     if (tags.leisure === 'park' && !tags.operator && !tags.website && !tags.tourism) return true;
     
-    // Only exclude nature reserves without visitor centers
     if (tags.leisure === 'nature_reserve' && tags.visitor_centre !== 'yes') return true;
 
-    // Exclude bars and nightclubs
     if (tags.amenity === 'nightclub' || tags.amenity === 'bar' || tags.amenity === 'pub') return true;
 
-    // Don't exclude gardens, arboretums, conservatories, or observatories
     if (tags.leisure === 'botanical_garden' || tags.leisure === 'garden' || 
         tags.leisure === 'arboretum' || tags.landuse === 'arboretum' ||
         tags['garden:type'] || tags.building === 'conservatory' ||
@@ -599,6 +533,9 @@ function isExcluded(tags, name) {
 }
 
 function getOrgType(tags) {
+    if (tags.shop) return ({art: 'Art Store', craft: 'Craft Store', musical_instrument: 'Music Store', music: 'Music Store', books: 'Bookstore', antiques: 'Antiques Store'})[tags.shop] || 'Cultural Store';
+    if (['music_venue', 'concert_hall', 'events_venue'].includes(tags.amenity)) return 'Performance Venue';
+    if (tags.amenity === 'cinema') return 'Cinema';
     if (tags.tourism === 'museum') return 'Museum';
     if (tags.tourism === 'gallery') return 'Art Gallery';
     if (tags.amenity === 'arts_centre' || tags.leisure === 'arts_centre') return 'Arts Center';
@@ -773,8 +710,7 @@ function displayResults(organizations) {
     elements.downloadCsvBtn.disabled = false;
     resetSortIndicators();
     
-    // Re-setup sortable headers after table is displayed
-    setupSortableHeaders();
+
 }
 
 function getBadgeClass(type) {
@@ -838,6 +774,10 @@ function handleSort(column) {
         currentSortDirection = 'asc';
     }
 
+    renderSortedResults(column);
+}
+
+function renderSortedResults(column) {
     const sorted = [...currentResults].sort((a, b) => {
         let aVal, bVal;
 
@@ -1014,6 +954,10 @@ function escapeCsv(value) {
 }
 
 function showLoading(message = 'Searching...') {
+    elements.resultsSection.style.display = 'block';
+    currentResults = [];
+    elements.resultsCount.textContent = 'Searching…';
+    elements.downloadCsvBtn.disabled = true;
     elements.loadingContainer.style.display = 'flex';
     elements.tableContainer.style.display = 'none';
     elements.searchBtn.disabled = true;
@@ -1035,6 +979,8 @@ function updateLoadingMessage(message) {
 }
 
 function showError(message) {
+    elements.resultsSection.style.display = 'block';
+    if (currentResults.length === 0) elements.resultsCount.textContent = '0 organizations found';
     const errorElement = elements.errorMessage;
     if (errorElement) {
         const messageSpan = errorElement.querySelector('span') || errorElement;

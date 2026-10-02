@@ -99,12 +99,12 @@
                 </div>
             </div>
 
-            <div id="loading-container" class="loading-container" style="display: none;">
+            <div id="loading-container" role="status" aria-live="polite" class="loading-container" style="display: none;">
                 <div class="loading-spinner"></div>
                 <p class="loading-text">Searching for cultural organizations...</p>
             </div>
 
-            <div id="error-message" class="error-message" style="display: none;">
+            <div id="error-message" role="alert" class="error-message" style="display: none;">
                 <i class="fas fa-exclamation-triangle"></i>
                 <span></span>
             </div>
@@ -144,7 +144,7 @@
                 <i class="fas fa-heart"></i> 
                 Created by Samarth Gaggar | 
                 <i class="fas fa-database"></i> 
-                Data sources: OpenStreetMap, Foursquare, Wikipedia
+                Data source: OpenStreetMap
             </p>
         </div>
     </footer>
@@ -167,7 +167,5 @@
             }
         });
     </script>
-</body>
-</html>
 </body>
 </html>
