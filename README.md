@@ -7,8 +7,8 @@ A web-based tool that lets you search for arts, culture, and educational organiz
 - **Location Search:** Enter a city or address to find nearby arts and culture organizations.
 - **Radius Adjustment:** Specify the search area, from 5 km to 50 km.
 - **More place types:** Includes art and craft stores, bookstores, cinemas, music venues, museums, galleries, theaters, libraries, and creative spaces.
-- **Contact details:** Results show up right away. The app tries to find contact pages in the background when a website is available.
-- **Interactive Results:** Sort results by name, type, or contact. Fully keyboard and screen reader accessible.
+- **Contact details:** Map results appear first. The app then checks listed websites for public contact pages and email addresses.
+- **Interactive Results:** Sort by organization, website, contact, or type using the table headers.
 - **CSV Export:** Download full results for further use.
 - **Responsive Design:** Works on both desktop and mobile.
 
@@ -28,28 +28,27 @@ A web-based tool that lets you search for arts, culture, and educational organiz
 
 ## How It Works
 
-- **Geolocation:** Converts the entered location to coordinates using OpenStreetMap Nominatim.
-- **Data Query:** Uses Overpass API to locate arts, culture, and educational organizations in the vicinity, filtering by relevant tags.
-- **Contact Information:** Shows contact details recorded in OpenStreetMap and checks websites for contact pages in the background.
-- **Results Display:** Shows all matching organizations in an accessible format, allowing sorting and CSV export.
+- Nominatim resolves the location, with Photon as a backup if Nominatim is unavailable. The results show the matched location and selected radius.
+- Overpass searches OpenStreetMap nodes, ways, and relations within that radius. The app selects regional databases using Geofabrik coverage outlines and tries global servers when the matching regional servers fail.
+- OpenStreetMap tags supply the initial website, email, and phone. The app uses Hexlet AllOrigins to check listed websites and linked contact pages for additional public contact details.
+- CSV export includes the details found at download time. The table shows progress while website checks are running.
 
 ## Customization
 
-- Modify search filters or add organization types directly in the Overpass API query inside `app.js`.
+- Update `placeConditions` and `getOrgType` in `app.js` to add place types.
+- `overpass-regions.json` contains the seven [Geofabrik extract outlines](https://download.geofabrik.de/technical.html#polygons) used by [Dresel Overpass](https://ovp.dresel.systems/en/). Its coordinates come from the `.poly` files for Europe, Africa, Asia, North America, Central America, South America, and Australia and Oceania.
 - Change color themes or layout by editing `style.css`.
 
 ## Accessibility
 
-- Semantic HTML with strong color contrast, ARIA labels, and keyboard-friendly navigation.
-- All interactive elements are screen reader compatible.
+- The search form and sort buttons work with the keyboard. Search status and errors are announced through live regions.
 
 ## Troubleshooting
 
 - If you find no results, try searching a larger city or increase the search radius.
-- If experience API/network errors, Overpass or Nominatim services may be rate-limited—wait a few minutes, then retry.
-- If a service takes too long, the app shows an error instead of searching forever. It also tries a second Overpass server.
-- Contact-page checks use a third-party proxy and may fail for some websites.
-- OpenStreetMap coverage varies, so this will not contain every local business.
+- If the displayed place is different from the one you wanted, include a state, province, or country.
+- Public map services can be busy, especially for large radii. If a search times out, try again or choose a smaller radius.
+- OpenStreetMap coverage varies by location. Website checks can also miss contact details on pages that block automated requests or require JavaScript to display them.
 
 ## Credits
 

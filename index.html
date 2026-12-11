@@ -5,18 +5,20 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Cultural Arts Partner Finder | Discover Local Arts Organizations</title>
     <meta name="description" content="Find museums, galleries, theaters, and cultural centers in your area. Connect with local arts organizations and cultural partners.">
-    
+
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-    
+
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    
+
+    <link rel="icon" href="data:,">
     <link rel="stylesheet" href="style.css">
+    <script src="app.js" defer></script>
 </head>
 <body>
 
-    
+
     <header class="hero-section">
         <div class="container">
             <div class="hero-content">
@@ -25,7 +27,7 @@
                     Arts and Culture
                 </h1>
                 <p class="hero-subtitle">
-                    Find Arts and Cultures Partners in any area
+                    Find arts and culture partners near any city or address
                 </p>
             </div>
         </div>
@@ -40,28 +42,29 @@
                         <label for="location-input" class="form-label">
                             <i class="fas fa-map-marker-alt"></i> Location
                         </label>
-                        <input 
-                            type="text" 
-                            id="location-input" 
-                            class="form-input" 
+                        <input
+                            type="text"
+                            id="location-input"
+                            class="form-input"
                             placeholder="Enter city, state, or address"
                             required
                             autocomplete="off"
+                            maxlength="250"
                         >
                     </div>
 
                     <div class="form-group">
                         <label for="radius-slider" class="form-label">
-                            <i class="fas fa-radar"></i> Search Radius: 
+                            <i class="fas fa-radar"></i> Search Radius:
                             <span id="radius-display" class="range-value">25 km</span>
                         </label>
                         <div class="range-container">
-                            <input 
-                                type="range" 
-                                id="radius-slider" 
+                            <input
+                                type="range"
+                                id="radius-slider"
                                 class="range-input"
-                                min="5" 
-                                max="50" 
+                                min="5"
+                                max="50"
                                 value="25"
                                 step="5"
                             >
@@ -72,10 +75,10 @@
                         </div>
                     </div>
 
-                    <button 
-                        id="search-btn" 
+                    <button
+                        id="search-btn"
                         class="btn btn-primary btn-full"
-                        type="button"
+                        type="submit"
                     >
                         <i class="fas fa-search"></i>
                         <span>Discover Cultural Partners</span>
@@ -90,7 +93,7 @@
                     <i class="fas fa-landmark"></i> Discovered Organizations
                 </h2>
                 <div class="results-actions">
-                    <span id="results-count" class="results-count">
+                    <span id="results-count" class="results-count" role="status">
                         <i class="fas fa-list"></i> 0 organizations found
                     </span>
                     <button id="download-csv" class="btn btn-secondary" disabled>
@@ -98,6 +101,9 @@
                     </button>
                 </div>
             </div>
+
+            <p id="results-location" class="results-note"></p>
+            <p id="contact-status" class="results-note" role="status"></p>
 
             <div id="loading-container" role="status" aria-live="polite" class="loading-container" style="display: none;">
                 <div class="loading-spinner"></div>
@@ -109,31 +115,37 @@
                 <span></span>
             </div>
 
-            <div id="table-container" class="table-container" style="display: none;">
+            <div id="table-container" class="table-container" tabindex="0" role="region" aria-label="Organizations" style="display: none;">
                 <table class="results-table">
                     <thead>
                         <tr>
-                            <th class="sortable" data-column="name">
-                                <i class="fas fa-building"></i> Organization
-                                <span class="sort-indicator">↕</span>
+                            <th class="sortable" scope="col" data-column="name">
+                                <button type="button">
+                                    <i class="fas fa-building" aria-hidden="true"></i> Organization
+                                    <span class="sort-indicator" aria-hidden="true">↕</span>
+                                </button>
                             </th>
-                            <th class="sortable" data-column="website">
-                                <i class="fas fa-globe"></i> Website
-                                <span class="sort-indicator">↕</span>
+                            <th class="sortable" scope="col" data-column="website">
+                                <button type="button">
+                                    <i class="fas fa-globe" aria-hidden="true"></i> Website
+                                    <span class="sort-indicator" aria-hidden="true">↕</span>
+                                </button>
                             </th>
-                            <th class="sortable" data-column="contact">
-                                <i class="fas fa-envelope"></i> Contact
-                                <span class="sort-indicator">↕</span>
+                            <th class="sortable" scope="col" data-column="contact">
+                                <button type="button">
+                                    <i class="fas fa-envelope" aria-hidden="true"></i> Contact
+                                    <span class="sort-indicator" aria-hidden="true">↕</span>
+                                </button>
                             </th>
-                            <th class="sortable" data-column="type">
-                                <i class="fas fa-tag"></i> Type
-                                <span class="sort-indicator">↕</span>
+                            <th class="sortable" scope="col" data-column="type">
+                                <button type="button">
+                                    <i class="fas fa-tag" aria-hidden="true"></i> Type
+                                    <span class="sort-indicator" aria-hidden="true">↕</span>
+                                </button>
                             </th>
                         </tr>
                     </thead>
-                    <tbody id="results-tbody">
-
-                    </tbody>
+                    <tbody id="results-tbody"></tbody>
                 </table>
             </div>
         </section>
@@ -141,31 +153,13 @@
     <footer class="footer">
         <div class="container">
             <p>
-                <i class="fas fa-heart"></i> 
-                Created by Samarth Gaggar | 
-                <i class="fas fa-database"></i> 
-                Data source: OpenStreetMap
+                <i class="fas fa-heart"></i>
+                Created by Samarth Gaggar |
+                <i class="fas fa-database"></i>
+                Data source: <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>
             </p>
         </div>
     </footer>
 
-    <script src="app.js"></script>
-    <script>
-        document.addEventListener('DOMContentLoaded', () => {
-            const slider = document.getElementById('radius-slider');
-            const display = document.getElementById('radius-display');
-            
-            if (slider && display) {
-                const updateSlider = () => {
-                    const value = slider.value;
-                    const percentage = ((value - slider.min) / (slider.max - slider.min)) * 100;
-                    slider.style.setProperty('--value', percentage + '%');
-                    display.textContent = value + ' km';
-                };
-                slider.addEventListener('input', updateSlider);
-                updateSlider();
-            }
-        });
-    </script>
 </body>
 </html>

@@ -1,539 +1,372 @@
+const globalPlaceServices = [
+    'https://overpass.private.coffee/api/interpreter',
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+];
+const geocodeCache = new Map();
+const placesCache = new Map();
+const contactCache = new Map();
+
+let elements;
 let currentResults = [];
 let currentSortColumn = null;
 let currentSortDirection = 'asc';
-let elements = {};
 let searchInProgress = false;
-let searchVersion = 0;
+let contactController;
+let regionCoverage;
 let lastGeocodeRequest = 0;
-const geocodeCache = new Map();
 
-// Keep a slow map service from leaving the search button disabled forever.
-async function fetchJson(url, options = {}, timeoutMs = 15000) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-        const response = await fetch(url, { ...options, signal: controller.signal });
-        if (!response.ok) throw new Error(`Could not reach the service (HTTP ${response.status}). Please try again shortly.`);
-        return await response.json();
-    } catch (error) {
-        if (error.name === 'AbortError') throw new Error('The request timed out. Please try again or use a smaller radius.');
-        throw error;
-    } finally {
-        clearTimeout(timeout);
-    }
-}
-
-// Initialize app
-document.addEventListener('DOMContentLoaded', () => {
-    console.log('DOM loaded, initializing...');
-    initializeApp();
-});
+document.addEventListener('DOMContentLoaded', initializeApp);
 
 function initializeApp() {
-    console.log('Getting elements...');
-    
-    // Get DOM elements
-    elements.locationInput = document.getElementById('location-input');
-    elements.searchBtn = document.getElementById('search-btn');
-    elements.radiusSlider = document.getElementById('radius-slider');
-    elements.radiusDisplay = document.getElementById('radius-display');
-    elements.resultsSection = document.getElementById('results-section');
-    elements.loadingContainer = document.getElementById('loading-container');
-    elements.errorMessage = document.getElementById('error-message');
-    elements.tableContainer = document.getElementById('table-container');
-    elements.resultsTbody = document.getElementById('results-tbody');
-    elements.resultsCount = document.getElementById('results-count');
-    elements.downloadCsvBtn = document.getElementById('download-csv');
+    const ids = {
+        form: 'search-form',
+        locationInput: 'location-input',
+        radiusSlider: 'radius-slider',
+        radiusDisplay: 'radius-display',
+        searchBtn: 'search-btn',
+        resultsSection: 'results-section',
+        resultsCount: 'results-count',
+        resultsLocation: 'results-location',
+        contactStatus: 'contact-status',
+        loadingContainer: 'loading-container',
+        errorMessage: 'error-message',
+        tableContainer: 'table-container',
+        resultsTbody: 'results-tbody',
+        downloadCsvBtn: 'download-csv'
+    };
+    elements = Object.fromEntries(Object.entries(ids).map(([key, id]) => [key, document.getElementById(id)]));
 
-    console.log('Elements found:', {
-        searchBtn: !!elements.searchBtn,
-        locationInput: !!elements.locationInput,
-        radiusSlider: !!elements.radiusSlider
+    elements.form.addEventListener('submit', event => {
+        event.preventDefault();
+        void handleSearch();
     });
+    elements.radiusSlider.addEventListener('input', updateRadiusDisplay);
+    elements.downloadCsvBtn.addEventListener('click', downloadCsv);
 
-    setupEventListeners();
-    setupSortableHeaders();
+    for (const header of document.querySelectorAll('.sortable')) {
+        header.querySelector('button').addEventListener('click', () => handleSort(header.dataset.column));
+    }
     updateRadiusDisplay();
-    
-    console.log('App initialized successfully');
-}
-
-function setupEventListeners() {
-    // Search button
-    if (elements.searchBtn) {
-        console.log('Setting up search button listener');
-        elements.searchBtn.addEventListener('click', function(e) {
-            console.log('Search button clicked');
-            e.preventDefault();
-            handleSearch();
-        });
-    }
-    
-    // Enter key on location input
-    if (elements.locationInput) {
-        elements.locationInput.addEventListener('keypress', function(e) {
-            if (e.key === 'Enter') {
-                console.log('Enter key pressed');
-                e.preventDefault();
-                handleSearch();
-            }
-        });
-    }
-
-    // Radius slider
-    if (elements.radiusSlider) {
-        elements.radiusSlider.addEventListener('input', updateRadiusDisplay);
-        elements.radiusSlider.addEventListener('change', updateRadiusDisplay);
-    }
-
-    // Download CSV button
-    if (elements.downloadCsvBtn) {
-        elements.downloadCsvBtn.addEventListener('click', downloadCsv);
-    }
-}
-
-function setupSortableHeaders() {
-    document.querySelectorAll('.sortable').forEach(header => {
-        header.addEventListener('click', () => handleSort(header.dataset.column));
-    });
 }
 
 function updateRadiusDisplay() {
-    if (elements.radiusSlider && elements.radiusDisplay) {
-        const value = elements.radiusSlider.value;
-        elements.radiusDisplay.textContent = `${value} km`;
-    }
+    const { value, min, max, style } = elements.radiusSlider;
+    style.setProperty('--value', `${(value - min) / (max - min) * 100}%`);
+    elements.radiusDisplay.textContent = `${value} km`;
 }
 
 async function handleSearch() {
     if (searchInProgress) return;
-    console.log('handleSearch called');
-    
-    const location = elements.locationInput?.value?.trim();
-    console.log('Location input:', location);
-    
+
+    const location = elements.locationInput.value.trim();
     if (!location) {
-        console.log('No location provided');
         showError('Please enter a location to search.');
+        elements.locationInput.focus();
         return;
     }
 
     searchInProgress = true;
-    const version = ++searchVersion;
+    const radiusKm = Number(elements.radiusSlider.value);
+    contactController?.abort();
+    contactController = new AbortController();
+    showLoading();
+
     try {
-        showLoading('Finding location...');
-        hideError();
-        
-        console.log('Starting geocoding...');
         const coords = await geocodeLocation(location);
-        console.log('Location found:', coords);
-        
-        updateLoadingMessage('Searching for cultural, wellness, and nature organizations...');
-        const radius = parseInt(elements.radiusSlider?.value || 25) * 1000;
-        console.log('Search radius:', radius);
-        
-        const organizations = await searchCulturalOrganizations(coords, radius);
-        console.log(`Found ${organizations.length} organizations`);
-        
-        currentResults = organizations;
-        displayResults(currentResults);
-        // Show the useful part first; contact-page checks can finish later.
-        void processContactPagesFast(organizations, version).catch(error => {
-            console.warn('Contact lookup failed:', error.message);
-        });
-        
+        elements.resultsLocation.textContent = `Near ${coords.display_name || location} · ${radiusKm} km radius`;
+        updateLoadingMessage('Searching for nearby organizations…');
+        const organizations = await searchCulturalOrganizations(coords, radiusKm * 1000);
+        displayResults(organizations);
+
+        // show the mapped results while the websites are still loading
+        void processContactPagesFast(organizations, contactController.signal);
     } catch (error) {
-        console.error('Search error:', error);
-        showError(error.message || 'Search failed. Please try again.');
+        showError(error.message);
     } finally {
         searchInProgress = false;
         hideLoading();
     }
 }
 
-async function geocodeLocation(location) {
-    const key = location.toLowerCase().trim();
-    if (geocodeCache.has(key)) return geocodeCache.get(key);
+async function readResponse(url, read, options, timeoutMs) {
+    const controller = new AbortController();
+    const parent = options.signal;
+    const cancel = () => controller.abort();
+    if (parent?.aborted) cancel();
+    parent?.addEventListener('abort', cancel, { once: true });
+    const timeout = setTimeout(cancel, timeoutMs);
 
-    // Nominatim asks clients to stay under one request per second.
-    const waitMs = 1000 - (Date.now() - lastGeocodeRequest);
-    if (waitMs > 0) await sleep(waitMs);
-
-    lastGeocodeRequest = Date.now();
-    const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(location)}&limit=1`;
-    const data = await fetchJson(url);
-    if (!Array.isArray(data) || data.length === 0) {
-        throw new Error('Location not found. Please try a city, state, or more complete address.');
-    }
-    const coords = {
-        lat: Number(data[0].lat),
-        lon: Number(data[0].lon),
-        display_name: data[0].display_name
-    };
-    if (!Number.isFinite(coords.lat) || !Number.isFinite(coords.lon)) {
-        throw new Error('The location service returned invalid coordinates. Please try again.');
-    }
-    geocodeCache.set(key, coords);
-    return coords;
-}
-
-// Fast contact page finder using CORS proxy
-async function findContactPageFast(website) {
-    if (!website) return '';
-    
-    const baseUrl = website.startsWith('http') ? website : `https://${website}`;
-    
     try {
-        // Use AllOrigins CORS proxy to fetch the page content
-        const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(baseUrl)}`;
-        
-        const data = await fetchJson(proxyUrl, {}, 4000);
-        const htmlContent = data.contents;
-        
-        if (!htmlContent) {
-            throw new Error('No content received');
-        }
-        
-        // Parse HTML and find contact links
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(htmlContent, 'text/html');
-        
-        // Look for contact links with various strategies
-        const contactUrl = findContactLinkInHTML(doc, baseUrl);
-        
-        return contactUrl;
-        
+        const response = await fetch(url, { ...options, signal: controller.signal });
+        if (!response.ok) throw new Error(`The service returned HTTP ${response.status}.`);
+        return await read(response);
     } catch (error) {
-        console.warn('Error fetching contact page for', website, ':', error.message);
-        return '';
+        if (controller.signal.aborted) throw new Error('The request timed out or was canceled.');
+        if (error instanceof TypeError) throw new Error('Could not connect to the service.');
+        throw error;
+    } finally {
+        clearTimeout(timeout);
+        parent?.removeEventListener('abort', cancel);
     }
 }
 
-// Smart contact link finder in HTML
-function findContactLinkInHTML(doc, baseUrl) {
-    try {
-        const urlObj = new URL(baseUrl);
-        const domain = urlObj.origin;
-        
-        // Strategy 1: Look for navigation links with contact keywords
-        const navSelectors = [
-            'nav a', 'header a', '.menu a', '.navigation a', 
-            '.navbar a', '.nav a', '.main-nav a', '.primary-nav a'
-        ];
-        
-        for (const selector of navSelectors) {
-            const links = doc.querySelectorAll(selector);
-            for (const link of links) {
-                const text = link.textContent?.trim().toLowerCase() || '';
-                const href = link.getAttribute('href');
-                
-                if (!href) continue;
-                
-                // Check for contact-related text
-                if (text.includes('contact') || text.includes('reach') || 
-                    text.includes('touch') || text.includes('connect')) {
-                    
-                    const fullUrl = makeAbsoluteUrl(href, domain);
-                    if (fullUrl && isValidContactUrl(fullUrl, text)) {
-                        return fullUrl;
-                    }
-                }
-            }
-        }
-        
-        // Strategy 2: Look for any links with contact in href
-        const allLinks = doc.querySelectorAll('a[href*="contact"], a[href*="Contact"]');
-        for (const link of allLinks) {
-            const href = link.getAttribute('href');
-            const text = link.textContent?.trim().toLowerCase() || '';
-            
-            if (href) {
-                const fullUrl = makeAbsoluteUrl(href, domain);
-                if (fullUrl && isValidContactUrl(fullUrl, text)) {
-                    return fullUrl;
-                }
-            }
-        }
-        
-        // Strategy 3: Look for footer contact links
-        const footerSelectors = ['footer a', '.footer a', '.site-footer a'];
-        for (const selector of footerSelectors) {
-            const links = doc.querySelectorAll(selector);
-            for (const link of links) {
-                const text = link.textContent?.trim().toLowerCase() || '';
-                const href = link.getAttribute('href');
-                
-                if (!href) continue;
-                
-                if (text.includes('contact')) {
-                    const fullUrl = makeAbsoluteUrl(href, domain);
-                    if (fullUrl && isValidContactUrl(fullUrl, text)) {
-                        return fullUrl;
-                    }
-                }
-            }
-        }
-        
-        return '';
-        
-    } catch (error) {
-        console.warn('Error parsing HTML for contact links:', error);
-        return '';
-    }
-}
-
-// Convert relative URLs to absolute URLs
-function makeAbsoluteUrl(href, domain) {
-    try {
-        if (href.startsWith('http')) {
-            return href;
-        } else if (href.startsWith('/')) {
-            return domain + href;
-        } else if (href.startsWith('./')) {
-            return domain + '/' + href.substring(2);
-        } else if (!href.startsWith('#') && !href.startsWith('mailto:') && !href.startsWith('tel:')) {
-            return domain + '/' + href;
-        }
-        return '';
-    } catch (error) {
-        return '';
-    }
-}
-
-// Validate if this looks like a real contact URL
-function isValidContactUrl(url, linkText) {
-    try {
-        const urlObj = new URL(url);
-        const path = urlObj.pathname.toLowerCase();
-        const text = linkText.toLowerCase();
-        
-        // Exclude non-contact links
-        if (text.includes('contractor') || text.includes('contracts') || 
-            text.includes('contact lens') || text.includes('contact sport')) {
-            return false;
-        }
-        
-        // Must contain contact-related terms
-        return path.includes('contact') || text.includes('contact') || 
-               text.includes('reach') || text.includes('touch') || text.includes('connect');
-               
-    } catch {
-        return false;
-    }
-}
-
-// Do this after the table is visible so a few slow websites do not hold up a search.
-async function processContactPagesFast(organizations, version = searchVersion) {
-    const orgsWithWebsites = organizations.filter(org => org.website && !org.email && !org.contactPage);
-    
-    if (orgsWithWebsites.length === 0) {
-        return organizations;
-    }
-    
-    console.log(`Finding contact pages for ${orgsWithWebsites.length} organizations...`);
-    const batchSize = 8;
-    
-    for (let i = 0; i < orgsWithWebsites.length; i += batchSize) {
-        if (version !== searchVersion) return organizations;
-        const batch = orgsWithWebsites.slice(i, i + batchSize);
-        
-        await Promise.allSettled(batch.map(async (org) => {
-            try {
-                const contactPage = await findContactPageFast(org.website);
-                if (contactPage) {
-                    org.contactPage = contactPage;
-                    console.log(`Found contact page for ${org.name}: ${contactPage}`);
-                }
-            } catch (error) {
-                console.warn(`Failed to find contact for ${org.name}:`, error.message);
-            }
-        }));
-        
-        if (version !== searchVersion) return organizations;
-        if (currentSortColumn) {
-            renderSortedResults(currentSortColumn);
-        } else {
-            updateTableBody(currentResults);
-        }
-        
-        if (i + batchSize < orgsWithWebsites.length) {
-            await new Promise(resolve => setTimeout(resolve, 100));
-        }
-    }
-    
-    return organizations;
-}
-
-async function searchCulturalOrganizations(coords, radiusMeters) {
-    const query = `
-        [out:json][timeout:30];
-        (
-            // nwr includes nodes, ways, and relations, so venues mapped as areas still show up.
-            nwr["shop"~"^(art|craft|musical_instrument|music|books|antiques)$"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["amenity"~"^(cinema|music_venue|concert_hall|events_venue)$"](around:${radiusMeters},${coords.lat},${coords.lon});
-            // Museums and galleries
-            nwr["tourism"="museum"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["tourism"="gallery"](around:${radiusMeters},${coords.lat},${coords.lon});
-
-            // Arts and cultural centers
-            nwr["amenity"="arts_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["amenity"="theatre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["amenity"="library"]["library:type"!="academic"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["amenity"="community_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-
-            // Botanical gardens and specialized gardens
-            nwr["leisure"="botanical_garden"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["garden:type"="botanical"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["garden:type"="rose"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["garden:type"="japanese"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["garden:type"="herb"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["garden:type"="sculpture"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["leisure"="garden"]["garden:type"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            // Nature centers and wildlife facilities
-            nwr["tourism"="zoo"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["tourism"="aquarium"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["leisure"="nature_reserve"]["visitor_centre"="yes"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["amenity"="visitor_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["information"="visitor_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["leisure"="wildlife_hide"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            // Arboretums and tree collections
-            nwr["landuse"="arboretum"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["leisure"="arboretum"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            // Conservatories and greenhouses
-            nwr["building"="conservatory"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["greenhouse"="yes"]["tourism"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            // Managed parks with facilities
-            nwr["leisure"="park"]["operator"]["website"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["leisure"="park"]["tourism"="attraction"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            // Environmental education centers
-            nwr["amenity"="education_centre"]["education:type"="environmental"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["amenity"="education_centre"]["education:type"="nature"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            // Observatory and planetarium
-            nwr["man_made"="observatory"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["amenity"="planetarium"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            // Health and wellness
-            nwr["leisure"="spa"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["amenity"="spa"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["leisure"="yoga"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["sport"="yoga"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["sport"="pilates"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["leisure"="dance"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            // Cultural facilities
-            nwr["amenity"="cultural_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["amenity"="exhibition_centre"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            // Historic sites
-            nwr["historic"="museum"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["tourism"="attraction"]["historic"="yes"](around:${radiusMeters},${coords.lat},${coords.lon});
-            
-            // Creative spaces
-            nwr["craft"~"pottery|artist"](around:${radiusMeters},${coords.lat},${coords.lon});
-            nwr["amenity"="workshop"]["workshop:type"~"art|craft|pottery"](around:${radiusMeters},${coords.lat},${coords.lon});
-        );
-        out center tags;
-    `;
-    
-    const endpoints = [
-        'https://overpass-api.de/api/interpreter',
-        'https://overpass.kumi.systems/api/interpreter'
-    ];
-    let data;
-    let lastError;
-
-    for (const endpoint of endpoints) {
+function fetchJson(url, options = {}, timeoutMs = 8000) {
+    return readResponse(url, async response => {
         try {
-            data = await fetchJson(endpoint, {
-                method: 'POST',
-                body: 'data=' + encodeURIComponent(query),
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
-            }, 40000);
-            if (data.remark || !Array.isArray(data.elements)) {
-                throw new Error('The places service could not complete this search. Try a smaller radius.');
-            }
-            break;
+            return await response.json();
         } catch (error) {
-            lastError = error;
-            data = null;
-            updateLoadingMessage('Trying another places service...');
+            // overpass can send an xml error page even when we ask for json
+            if (error.name === 'SyntaxError') throw new Error('The service returned an unreadable response.');
+            throw error;
+        }
+    }, options, timeoutMs);
+}
+
+function saveToCache(cache, key, value, minutes, limit = 50) {
+    if (cache.has(key)) cache.delete(key);
+    if (cache.size >= limit) cache.delete(cache.keys().next().value);
+    cache.set(key, { value, expires: Date.now() + minutes * 60000 });
+}
+
+function readFromCache(cache, key) {
+    const entry = cache.get(key);
+    if (entry?.expires > Date.now()) return entry.value;
+    cache.delete(key);
+}
+
+function validCoordinates(lat, lon) {
+    return Number.isFinite(lat) && Math.abs(lat) <= 90 && Number.isFinite(lon) && Math.abs(lon) <= 180;
+}
+
+async function geocodeLocation(location) {
+    const key = location.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+    const cached = readFromCache(geocodeCache, key);
+    if (cached) return cached;
+
+    const query = encodeURIComponent(location);
+    const providers = [
+        async () => {
+            // nominatim asks clients to make at most one request per second
+            const delay = 1000 - (Date.now() - lastGeocodeRequest);
+            if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+            lastGeocodeRequest = Date.now();
+
+            const data = await fetchJson(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=${query}`);
+            if (!Array.isArray(data)) throw new Error('Invalid location response.');
+            if (!data.length) return null;
+            const { lat, lon, display_name } = data[0];
+            return { lat: parseFloat(lat), lon: parseFloat(lon), display_name };
+        },
+        async () => {
+            const data = await fetchJson(`https://photon.komoot.io/api/?limit=1&q=${query}`, {}, 5000);
+            if (!Array.isArray(data?.features)) throw new Error('Invalid location response.');
+            if (!data.features.length) return null;
+            const { geometry, properties = {} } = data.features[0];
+            const [lon, lat] = geometry?.coordinates || [];
+            const { name, city, state, country } = properties;
+            return { lat, lon, display_name: [...new Set([name, city, state, country].filter(Boolean))].join(', ') };
+        }
+    ];
+
+    for (const lookup of providers) {
+        let coords;
+        try {
+            coords = await lookup();
+            if (coords && !validCoordinates(coords.lat, coords.lon)) throw new Error('Invalid location coordinates.');
+        } catch {
+            continue;
+        }
+        if (!coords) throw new Error('Location not found. Try a city and country or a more complete address.');
+
+        saveToCache(geocodeCache, key, coords, 60);
+        return coords;
+    }
+
+    throw new Error('The location services are unavailable. Please try again shortly.');
+}
+
+const venueAmenities = 'cinema;music_venue;concert_hall;events_venue;arts_centre;theatre;community_centre;visitor_centre;planetarium;spa;cultural_centre;exhibition_centre';
+const shopTypes = new Map([
+    ['art', 'Art Store'],
+    ['craft', 'Craft Store'],
+    ['musical_instrument', 'Music Store'],
+    ['music', 'Music Store'],
+    ['books', 'Bookstore'],
+    ['antiques', 'Antiques Store']
+]);
+const placeConditions = [
+    `lrs_in(t["shop"], "${[...shopTypes.keys()].join(';')}")`,
+    `lrs_in(t["amenity"], "${venueAmenities}")`,
+    't["amenity"] == "library" && t["library:type"] != "academic"',
+    'lrs_in(t["tourism"], "museum;gallery;zoo;aquarium")',
+    'lrs_in(t["leisure"], "botanical_garden;wildlife_hide;arboretum;spa;yoga;dance;arts_centre")',
+    'lrs_in(t["garden:type"], "botanical;rose;japanese;herb;sculpture")',
+    't["leisure"] == "garden" && is_tag("garden:type")',
+    't["leisure"] == "nature_reserve" && t["visitor_centre"] == "yes"',
+    't["information"] == "visitor_centre"',
+    't["landuse"] == "arboretum"',
+    't["building"] == "conservatory"',
+    't["greenhouse"] == "yes" && is_tag("tourism")',
+    't["leisure"] == "park" && is_tag("operator") && (is_tag("website") || is_tag("contact:website"))',
+    't["leisure"] == "park" && t["tourism"] == "attraction"',
+    't["amenity"] == "education_centre" && lrs_in(t["education:type"], "environmental;nature")',
+    't["man_made"] == "observatory"',
+    'lrs_in(t["sport"], "yoga;pilates")',
+    't["historic"] == "museum"',
+    't["tourism"] == "attraction" && t["historic"] == "yes"',
+    'is_tag("craft")',
+    't["amenity"] == "workshop" && is_tag("workshop:type")'
+];
+
+function buildPlacesQuery({ lat, lon }, radius, timeout) {
+    const area = `(around:${radius},${lat},${lon})`;
+    const predicate = placeConditions.map(condition => `(${condition})`).join(' ||\n');
+    // check the tags in one radius scan to avoid a spatial lookup for each type
+    return `[out:json][timeout:${timeout}];\nnwr["name"]${area}(if:${predicate});\nout body center qt;`;
+}
+
+function regionTouchesSearch(ring, { lat, lon }, radius) {
+    const kmPerDegree = 111.195;
+    const latitudeScale = Math.cos(Math.min(90, Math.abs(lat) + radius / (kmPerDegree * 1000)) * Math.PI / 180);
+    const limit = radius / 1000 + 0.1;
+
+    // the extract outlines are split at the dateline, so check both sides
+    return [lon, lon - 360, lon + 360].some(center => {
+        let inside = false;
+        for (let i = 1; i < ring.length; i++) {
+            const [left, bottom] = ring[i - 1];
+            const [right, top] = ring[i];
+            if ((bottom > lat) !== (top > lat) && center < left + (right - left) * (lat - bottom) / (top - bottom)) {
+                inside = !inside;
+            }
+            const ax = (left - center) * kmPerDegree * latitudeScale;
+            const ay = (bottom - lat) * kmPerDegree;
+            const dx = (right - left) * kmPerDegree * latitudeScale;
+            const dy = (top - bottom) * kmPerDegree;
+            const lengthSquared = dx * dx + dy * dy;
+            const t = lengthSquared ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lengthSquared)) : 0;
+            if (Math.hypot(ax + t * dx, ay + t * dy) <= limit) return true;
+        }
+        return inside;
+    });
+}
+
+async function regionalPlaceServices(coords, radius) {
+    regionCoverage ??= await fetchJson('overpass-regions.json', {}, 3000).catch(() => null);
+    return Object.entries(regionCoverage || {})
+        .filter(([, rings]) => rings.some(ring => regionTouchesSearch(ring, coords, radius)))
+        .map(([region]) => `https://ovp.dresel.systems/${region}/interpreter`);
+}
+
+async function fetchPlaces(endpoint, query, timeout, signal) {
+    try {
+        const data = await fetchJson(endpoint, {
+            method: 'POST',
+            body: new URLSearchParams({ data: query }),
+            signal
+        }, timeout);
+        if (!data?.remark && Array.isArray(data?.elements)) return data.elements;
+    } catch {
+        // try the next provider on a timeout, network error, or html response
+    }
+    return null;
+}
+
+async function searchCulturalOrganizations(coords, radius) {
+    if (!validCoordinates(coords.lat, coords.lon) || !Number.isFinite(radius) || radius < 5000 || radius > 50000) {
+        throw new Error('Enter a valid location and choose a radius from 5 to 50 km.');
+    }
+
+    const cacheKey = `${coords.lat},${coords.lon},${radius}`;
+    const cached = readFromCache(placesCache, cacheKey);
+    if (cached) return cached.map(org => ({ ...org }));
+
+    const regional = await regionalPlaceServices(coords, radius);
+    const timeout = radius > 25000 ? 40 : 18;
+    const query = buildPlacesQuery(coords, radius, timeout);
+    let places;
+    if (regional.length) {
+        const responses = await Promise.all(regional.map(endpoint => fetchPlaces(endpoint, query, (timeout + 3) * 1000)));
+        if (responses.every(Array.isArray)) places = responses.flat();
+    }
+
+    if (!places) {
+        if (regional.length) updateLoadingMessage('Trying another places service…');
+        const controller = new AbortController();
+        try {
+            places = await Promise.any(globalPlaceServices.map(async endpoint => {
+                const response = await fetchPlaces(endpoint, query, (timeout + 3) * 1000, controller.signal);
+                if (!response) throw new Error('The places service did not return results.');
+                return response;
+            }));
+        } catch {
+            throw new Error('The places services could not complete the search. Try again shortly or choose a smaller radius.');
+        } finally {
+            controller.abort();
         }
     }
-    if (!data) throw lastError;
 
+    const organizations = parsePlaces(places, coords);
+    saveToCache(placesCache, cacheKey, organizations, 15, 15);
+    return organizations.map(org => ({ ...org }));
+}
+
+function parsePlaces(places, coords) {
+    const byName = new Map();
     const organizations = [];
-    const seen = new Set();
 
-    data.elements.forEach(element => {
-        if (!element.tags?.name) return;
+    for (const place of places) {
+        const tags = place?.tags;
+        const name = typeof tags?.name === 'string' ? tags.name.trim() : '';
+        if (!name || isExcluded(tags)) continue;
 
-        const { tags } = element;
-        const name = tags.name;
-        const key = name.toLowerCase().trim();
-        if (seen.has(key) || isExcluded(tags, name)) return;
-
-        seen.add(key);
-        organizations.push({
+        const type = getOrgType(tags);
+        if (type === 'Cultural Organization') continue;
+        const org = {
             name,
-            type: getOrgType(tags),
+            type,
             website: extractWebsite(tags),
             email: extractEmail(tags),
             phone: extractPhone(tags),
-            contactPage: '',
+            contactPage: extractWebUrl(tags['contact:form'], tags['contact:contact_page']),
             address: extractAddress(tags),
-            lat: element.lat ?? element.center?.lat,
-            lon: element.lon ?? element.center?.lon
-        });
-    });
+            lat: place.lat ?? place.center?.lat,
+            lon: place.lon ?? place.center?.lon
+        };
+        const key = name.normalize('NFC').toLowerCase();
+        if (!byName.has(key)) byName.set(key, []);
+        const matches = byName.get(key);
 
-    return organizations;
+        // a venue can be mapped as both a point and a building
+        const duplicate = matches.find(other => other.type === org.type
+            && (!other.address || !org.address || other.address === org.address)
+            && distanceKm(other, org) < 0.06);
+        if (duplicate) {
+            for (const field of ['website', 'email', 'phone', 'contactPage', 'address']) {
+                duplicate[field] ||= org[field];
+            }
+        } else {
+            matches.push(org);
+            organizations.push(org);
+        }
+    }
+
+    const distances = new Map(organizations.map(org => [org, distanceKm(coords, org)]));
+    return organizations.sort((a, b) => distances.get(a) - distances.get(b) || a.name.localeCompare(b.name));
 }
 
-function isExcluded(tags, name) {
-    const excludedAmenities = [
-        'university', 'college', 'school', 'kindergarten', 'music_school',
-        'conference_centre', 'shop', 'marketplace', 'supermarket', 'mall',
-        'dojo'
-    ];
-
-    const excludedWords = [
-        'university', 'college', 'school', 'academy', 'institute', 'campus',
-        'student'
-    ];
-
-    if (excludedAmenities.includes(tags.amenity)) return true;
-
-    if (tags.shop && !['art', 'craft', 'musical_instrument', 'music', 'books', 'antiques'].includes(tags.shop)) return true;
-
-    if (tags.building === 'university' || tags.building === 'college') return true;
-
-    const nameLower = name.toLowerCase();
-    if (excludedWords.some(word => new RegExp(`\\b${word}\\b`).test(nameLower))) return true;
-
-    if (tags.amenity === 'library' && tags['library:type'] === 'academic') return true;
-
-    if (tags.leisure === 'park' && !tags.operator && !tags.website && !tags.tourism) return true;
-    
-    if (tags.leisure === 'nature_reserve' && tags.visitor_centre !== 'yes') return true;
-
-    if (tags.amenity === 'nightclub' || tags.amenity === 'bar' || tags.amenity === 'pub') return true;
-
-    if (tags.leisure === 'botanical_garden' || tags.leisure === 'garden' || 
-        tags.leisure === 'arboretum' || tags.landuse === 'arboretum' ||
-        tags['garden:type'] || tags.building === 'conservatory' ||
-        tags.man_made === 'observatory' || tags.amenity === 'planetarium') return false;
-
-    return false;
+function distanceKm(a, b) {
+    if (!validCoordinates(a.lat, a.lon) || !validCoordinates(b.lat, b.lon)) return Infinity;
+    const radians = Math.PI / 180;
+    const deltaLat = (b.lat - a.lat) * radians;
+    const deltaLon = (b.lon - a.lon) * radians;
+    const h = Math.sin(deltaLat / 2) ** 2
+        + Math.cos(a.lat * radians) * Math.cos(b.lat * radians) * Math.sin(deltaLon / 2) ** 2;
+    return 12742 * Math.asin(Math.sqrt(Math.min(h, 1)));
 }
-
 function getOrgType(tags) {
-    if (tags.shop) return ({art: 'Art Store', craft: 'Craft Store', musical_instrument: 'Music Store', music: 'Music Store', books: 'Bookstore', antiques: 'Antiques Store'})[tags.shop] || 'Cultural Store';
+    const shopType = shopTypes.get(tags.shop);
+    if (shopType) return shopType;
     if (['music_venue', 'concert_hall', 'events_venue'].includes(tags.amenity)) return 'Performance Venue';
     if (tags.amenity === 'cinema') return 'Cinema';
     if (tags.tourism === 'museum') return 'Museum';
@@ -544,177 +377,50 @@ function getOrgType(tags) {
     if (tags.amenity === 'community_centre') return 'Community Center';
     if (tags.amenity === 'exhibition_centre') return 'Exhibition Center';
     if (tags.amenity === 'cultural_centre') return 'Cultural Center';
-    
-    // Botanical gardens and specialized gardens
+
     if (tags.leisure === 'botanical_garden' || tags['garden:type'] === 'botanical') return 'Botanical Garden';
     if (tags['garden:type'] === 'rose') return 'Rose Garden';
     if (tags['garden:type'] === 'japanese') return 'Japanese Garden';
     if (tags['garden:type'] === 'herb') return 'Herb Garden';
     if (tags['garden:type'] === 'sculpture') return 'Sculpture Garden';
     if (tags.leisure === 'garden' && tags['garden:type']) return 'Specialty Garden';
-    
-    // Nature and wildlife
+
     if (tags.tourism === 'zoo') return 'Zoo';
     if (tags.tourism === 'aquarium') return 'Aquarium';
     if (tags.leisure === 'nature_reserve') return 'Nature Reserve';
     if (tags.amenity === 'visitor_centre' || tags.information === 'visitor_centre') return 'Visitor Center';
     if (tags.leisure === 'wildlife_hide') return 'Wildlife Viewing';
-    
-    // Arboretums and tree collections
+
     if (tags.landuse === 'arboretum' || tags.leisure === 'arboretum') return 'Arboretum';
-    
-    // Conservatories and greenhouses
+
     if (tags.building === 'conservatory') return 'Conservatory';
     if (tags.greenhouse === 'yes' && tags.tourism) return 'Greenhouse & Gardens';
-    
-    // Managed parks
+
     if (tags.leisure === 'park' && (tags.operator || tags.website || tags.tourism === 'attraction')) return 'Public Garden & Park';
-    
-    // Educational centers
-    if (tags.amenity === 'education_centre' && 
+
+    if (tags.amenity === 'education_centre' &&
         (tags['education:type'] === 'environmental' || tags['education:type'] === 'nature')) return 'Environmental Education Center';
-    
-    // Observatory and planetarium
+
     if (tags.man_made === 'observatory') return 'Observatory';
     if (tags.amenity === 'planetarium') return 'Planetarium';
-    
-    // Health and wellness
+
     if (tags.amenity === 'spa' || tags.leisure === 'spa') return 'Spa & Wellness';
     if (tags.sport === 'yoga' || tags.leisure === 'yoga') return 'Yoga Studio';
     if (tags.sport === 'pilates') return 'Pilates Studio';
     if (tags.leisure === 'dance') return 'Dance Studio';
-    
-    // Creative spaces
-    if (tags.craft === 'artist') return 'Artist Studio';
-    if (tags.craft === 'pottery') return 'Pottery Studio';
-    if (tags.amenity === 'workshop') return 'Creative Workshop';
-    
-    // Historic
+
+    if (/artist/.test(tags.craft || '')) return 'Artist Studio';
+    if (/pottery/.test(tags.craft || '')) return 'Pottery Studio';
+    if (tags.amenity === 'workshop' && /art|craft|pottery/.test(tags['workshop:type'] || '')) return 'Creative Workshop';
+
     if (tags.historic === 'museum') return 'Historic Museum';
     if (tags.tourism === 'attraction' && tags.historic === 'yes') return 'Historic Site';
-    
+
     return 'Cultural Organization';
 }
 
-function extractWebsite(tags) {
-    return tags.website || tags['contact:website'] || tags.url || tags['contact:url'] || '';
-}
 
-function extractEmail(tags) {
-    return tags.email || tags['contact:email'] || '';
-}
-
-function extractPhone(tags) {
-    return tags.phone || tags['contact:phone'] || tags['phone:US'] || tags['contact:mobile'] || '';
-}
-
-function extractAddress(tags) {
-    const parts = [];
-    if (tags['addr:housenumber']) parts.push(tags['addr:housenumber']);
-    if (tags['addr:street']) parts.push(tags['addr:street']);
-    if (tags['addr:city']) parts.push(tags['addr:city']);
-    if (tags['addr:state']) parts.push(tags['addr:state']);
-    if (tags['addr:postcode']) parts.push(tags['addr:postcode']);
-    
-    return parts.join(', ') || tags['addr:full'] || '';
-}
-
-function displayResults(organizations) {
-    console.log('Displaying results:', organizations.length);
-    
-    elements.resultsSection.style.display = 'block';
-    elements.resultsCount.textContent = `${organizations.length} organization${organizations.length !== 1 ? 's' : ''} found`;
-    
-    if (organizations.length === 0) {
-        elements.tableContainer.style.display = 'none';
-        elements.downloadCsvBtn.disabled = true;
-        showError('No cultural organizations found in this area. Try expanding your search radius or searching a different location.');
-        return;
-    }
-    
-    // Clear previous results
-    elements.resultsTbody.innerHTML = '';
-    
-    // Add each organization to the table
-    organizations.forEach(org => {
-        const row = document.createElement('tr');
-        
-        // Name cell
-        const nameCell = document.createElement('td');
-        nameCell.textContent = org.name;
-        row.appendChild(nameCell);
-        
-        // Website cell
-        const websiteCell = document.createElement('td');
-        if (org.website) {
-            const link = document.createElement('a');
-            link.href = org.website.startsWith('http') ? org.website : `https://${org.website}`;
-            link.textContent = 'Visit Website';
-            link.className = 'table-link';
-            link.target = '_blank';
-            link.rel = 'noopener noreferrer';
-            websiteCell.appendChild(link);
-        } else {
-            websiteCell.textContent = '-';
-        }
-        row.appendChild(websiteCell);
-
-        // Contact cell - prioritized display with verified contact pages
-        const contactCell = document.createElement('td');
-        if (org.email) {
-            const mailLink = document.createElement('a');
-            mailLink.href = `mailto:${org.email}`;
-            mailLink.textContent = org.email;
-            mailLink.className = 'table-link';
-            contactCell.appendChild(mailLink);
-        } else if (org.contactPage) {
-            const contactLink = document.createElement('a');
-            contactLink.href = org.contactPage;
-            contactLink.textContent = 'Contact Page';
-            contactLink.className = 'table-link';
-            contactLink.target = '_blank';
-            contactLink.rel = 'noopener noreferrer';
-            contactCell.appendChild(contactLink);
-            
-            // Add verified indicator for found contact pages
-            const verifiedIcon = document.createElement('i');
-            verifiedIcon.className = 'fas fa-check-circle';
-            verifiedIcon.style.color = '#10B981';
-            verifiedIcon.style.marginLeft = '4px';
-            verifiedIcon.style.fontSize = '0.8em';
-            verifiedIcon.title = 'Found on website';
-            contactCell.appendChild(verifiedIcon);
-        } else if (org.phone) {
-            const phoneLink = document.createElement('a');
-            phoneLink.href = `tel:${org.phone.replace(/[^\d+]/g, '')}`;
-            phoneLink.textContent = org.phone;
-            phoneLink.className = 'table-link';
-            contactCell.appendChild(phoneLink);
-        } else {
-            contactCell.textContent = '-';
-        }
-        row.appendChild(contactCell);
-
-        // Type cell
-        const typeCell = document.createElement('td');
-        const badge = document.createElement('span');
-        badge.className = `type-badge ${getBadgeClass(org.type)}`;
-        badge.textContent = org.type;
-        typeCell.appendChild(badge);
-        row.appendChild(typeCell);
-        
-        elements.resultsTbody.appendChild(row);
-    });
-    
-    elements.tableContainer.style.display = 'block';
-    elements.downloadCsvBtn.disabled = false;
-    resetSortIndicators();
-    
-
-}
-
-function getBadgeClass(type) {
-    const map = {
+const badgeClasses = {
         'Museum': 'type-museum',
         'Historic Museum': 'type-museum',
         'Art Gallery': 'type-gallery',
@@ -725,11 +431,10 @@ function getBadgeClass(type) {
         'Exhibition Center': 'type-arts-centre',
         'Library': 'type-library',
         'Visitor Center': 'type-library',
-        
-        // Gardens and nature
+
         'Botanical Garden': 'type-garden',
         'Rose Garden': 'type-garden',
-        'Japanese Garden': 'type-garden', 
+        'Japanese Garden': 'type-garden',
         'Herb Garden': 'type-garden',
         'Sculpture Garden': 'type-garden',
         'Specialty Garden': 'type-garden',
@@ -737,264 +442,444 @@ function getBadgeClass(type) {
         'Conservatory': 'type-garden',
         'Greenhouse & Gardens': 'type-garden',
         'Public Garden & Park': 'type-outdoor',
-        
-        // Wildlife and nature
+
         'Zoo': 'type-outdoor',
         'Aquarium': 'type-outdoor',
         'Nature Reserve': 'type-outdoor',
         'Wildlife Viewing': 'type-outdoor',
         'Environmental Education Center': 'type-outdoor',
-        
-        // Science and astronomy
+
         'Observatory': 'type-museum',
         'Planetarium': 'type-museum',
-        
-        // Wellness
+
         'Spa & Wellness': 'type-wellness',
         'Yoga Studio': 'type-wellness',
         'Pilates Studio': 'type-wellness',
         'Dance Studio': 'type-wellness',
-        
-        // Creative
+
         'Artist Studio': 'type-workshop',
         'Pottery Studio': 'type-workshop',
         'Creative Workshop': 'type-workshop',
-        
-        // Historic
-        'Historic Site': 'type-historic'
+
+        'Historic Site': 'type-historic',
+        'Cinema': 'type-theatre',
+        'Performance Venue': 'type-theatre'
+};
+
+function isExcluded(tags) {
+    if (tags.amenity === 'library' && tags['library:type'] === 'academic') return true;
+    if (tags.shop && !shopTypes.has(tags.shop)) return true;
+    return tags.leisure === 'nature_reserve' && tags.visitor_centre !== 'yes';
+}
+
+function webUrl(value, base) {
+    try {
+        const url = base ? new URL(value, base) : new URL(value);
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+        return url;
+    } catch {
+        return null;
+    }
+}
+
+function extractWebUrl(...values) {
+    for (const value of values) {
+        if (typeof value !== 'string') continue;
+        for (const candidate of value.trim().split(/;\s*(?=https?:\/\/|www\.)/i)) {
+            const text = candidate.trim();
+            if (!text || /\s/.test(text)) continue;
+            let url = webUrl(text);
+            if (!url && /^(?:\/\/)?[^/:]*\.[^/:]+(?::\d+)?(?:[/?#]|$)/.test(text)) {
+                url = webUrl(text.startsWith('//') ? `https:${text}` : `https://${text}`);
+            }
+            if (url?.hostname.includes('.')) return url.href;
+        }
+    }
+    return '';
+}
+
+function extractWebsite(tags) {
+    return extractWebUrl(tags.website, tags['contact:website'], tags.url, tags['contact:url']);
+}
+
+function cleanEmail(value) {
+    if (typeof value !== 'string') return '';
+    const address = value.trim();
+    return /^[a-z0-9._%+'-]+@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]{2,}$/i.test(address)
+        && !address.includes('..') ? address : '';
+}
+
+function extractEmail(tags) {
+    for (const value of [tags.email, tags['contact:email']]) {
+        if (typeof value !== 'string') continue;
+        const email = value.replace(/^mailto:/i, '').split(/[;,]/).map(cleanEmail).find(Boolean);
+        if (email) return email;
+    }
+    return '';
+}
+
+function extractPhone(tags) {
+    for (const value of [tags.phone, tags['contact:phone'], tags['phone:US'], tags['contact:mobile'], tags.mobile]) {
+        if (typeof value !== 'string') continue;
+        const phone = value.trim().split(';')[0];
+        if (phone.replace(/\D/g, '').length >= 5) return phone;
+    }
+    return '';
+}
+
+function extractAddress(tags) {
+    const street = tags['addr:street'] || tags['addr:place'];
+    const line = [tags['addr:housenumber'], street].filter(Boolean).join(' ');
+    return tags['addr:full'] || [line, tags['addr:city'] || tags['addr:town'] || tags['addr:village'],
+        tags['addr:state'] || tags['addr:province'], tags['addr:postcode'], tags['addr:country']].filter(Boolean).join(', ');
+}
+
+const contactWords = /\b(?:contacts?|contact[eo]|contactez|kontakt[ea]?|kontak|contato|contatti|contattaci|contacter|nous joindre|kapcsolat|iletişim|iletisim|yhteystiedot|reach us|get in touch|connect with us|enquir(?:y|ies)|inquir(?:y|ies))\b|お問い合わせ|お問合せ|聯絡|联系|문의|연락|اتصل بنا|تواصل معنا|контакты|контакти|связаться|επικοινωνία|संपर्क/iu;
+const specificContact = /\b(?:press|media|privacy|webmaster|jobs|careers|legal|staff|donat(?:e|ion|ions))\b/i;
+const nonContact = /\bcontact (?:lens(?:es)?|sport|tracing)\b/i;
+
+function readableText(value) {
+    try {
+        value = decodeURIComponent(value);
+    } catch {
+        // a malformed percent escape shouldn't discard the rest of the page
+    }
+    return value.normalize('NFC').replace(/[-_/]+/g, ' ').trim();
+}
+
+function hostnameMatches(first, second) {
+    const a = first.toLowerCase().replace(/^www\./, '');
+    const b = second.toLowerCase().replace(/^www\./, '');
+    return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
+}
+
+function getEmailCandidate(value, pageUrl, score) {
+    const email = cleanEmail(value);
+    if (!email) return null;
+    const [inbox, domain] = email.toLowerCase().split('@');
+    if (/^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|abuse|webmaster|postmaster|example|test)(?:[+._-]|$)/.test(inbox)
+        || /^(?:example\.(?:com|org|net)|domain\.com|email\.com|sentry\.io)$/.test(domain)
+        || /\.(?:png|svg|jpe?g|webp|gif)$/.test(domain)) return null;
+
+    if (hostnameMatches(domain, pageUrl.hostname)) score += 4;
+    if (/^(?:info|hello|contact|office|enquiries|inquiries|reception|bonjour|hola|kontakt|general)(?:[+._-]|$)/.test(inbox)) score += 4;
+    if (specificContact.test(readableText(inbox))) score -= 8;
+    return { email, score };
+}
+
+function extractPageContacts(html, pageUrl, isContactPage = false) {
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    // keep the markup in a template so scripts and page resources never load
+    const content = template.content;
+    const page = new URL(pageUrl);
+    const base = webUrl(content.querySelector('base[href]')?.getAttribute('href') || pageUrl, pageUrl) || page;
+    let contact = null;
+    let bestEmail = null;
+    const considerEmail = (value, score) => {
+        const candidate = getEmailCandidate(value, page, score);
+        if (candidate && (!bestEmail || candidate.score > bestEmail.score)) bestEmail = candidate;
     };
-    return map[type] || 'type-other';
+
+    for (const link of content.querySelectorAll('a[href]')) {
+        const href = link.getAttribute('href').trim();
+        const label = readableText([link.textContent, link.getAttribute('aria-label'), link.title].filter(Boolean).join(' '));
+        if (/^mailto:/i.test(href)) {
+            const recipients = href.slice(7).split('?')[0];
+            try {
+                for (const email of decodeURIComponent(recipients).split(/[,;]/)) {
+                    considerEmail(email, 7 + (isContactPage ? 2 : 0) - (specificContact.test(label) ? 6 : 0));
+                }
+            } catch {
+                // some sites have broken mailto encoding
+            }
+            continue;
+        }
+
+        if (!href) continue;
+        const url = webUrl(href, base.href);
+        if (!url) continue;
+        const samePage = url.pathname === page.pathname && url.search === page.search && url.origin === page.origin;
+        if (samePage && !contactWords.test(readableText(url.hash))) continue;
+        const path = readableText(`${url.pathname} ${url.search} ${url.hash}`);
+        const labelMatches = contactWords.test(label);
+        const pathMatches = contactWords.test(path);
+        const sameSite = hostnameMatches(url.hostname, page.hostname);
+        if ((!labelMatches && !(sameSite && pathMatches)) || nonContact.test(label) || nonContact.test(path)
+            || /\.(?:pdf|docx?|jpe?g|png)(?:$|[?#])/i.test(url.href)) continue;
+
+        const score = (labelMatches ? 6 : 0) + (sameSite ? 4 : 0) + (pathMatches ? 3 : 0)
+            - (specificContact.test(`${label} ${path}`) ? 8 : 0);
+        if (!contact || score > contact.score) contact = { url: url.href, score, follow: sameSite && !samePage };
+    }
+
+    const scope = isContactPage ? content : content.querySelector('footer, [role="contentinfo"], .footer, #footer');
+    if (scope) {
+        for (const element of scope.querySelectorAll('script, style, noscript, [hidden]')) element.remove();
+        const text = scope.textContent.replace(/\s*[[(]\s*at\s*[\])]\s*/gi, '@').replace(/\s*[[(]\s*dot\s*[\])]\s*/gi, '.');
+        for (const email of text.match(/[a-z0-9._%+'-]+@(?:[a-z0-9-]+\.)+[a-z0-9-]{2,}/gi) || []) {
+            const domain = email.split('@')[1];
+            if (isContactPage || hostnameMatches(domain, page.hostname)) considerEmail(email, isContactPage ? 5 : 2);
+        }
+    }
+
+    return { contact, bestEmail };
+}
+
+async function loadWebsite(url, signal) {
+    const data = await fetchJson(`https://allorigins.hexlet.app/get?url=${encodeURIComponent(url)}`, {
+        signal, credentials: 'omit'
+    }, 5500);
+
+    const status = data?.status?.http_code;
+    const contentType = data?.status?.content_type;
+    if (typeof data?.contents !== 'string' || !data.contents.trim() || data.contents.length > 2000000
+        || (typeof contentType === 'string' && !/\b(?:html|xhtml)\b/i.test(contentType))
+        || (status != null && !(status >= 200 && status < 300))) {
+        throw new Error('The website returned an unreadable page.');
+    }
+    return { html: data.contents, url: webUrl(data.status?.url || url)?.href || url };
+}
+
+async function findWebsiteContact(org, signal) {
+    const homepage = new URL(org.website);
+    homepage.hash = '';
+    const mappedContact = webUrl(org.contactPage);
+    const mappedContactOnSite = mappedContact && hostnameMatches(homepage.hostname, mappedContact.hostname);
+    const key = `${homepage.href}\n${org.email || ''}\n${mappedContact?.href || ''}`;
+    const cached = readFromCache(contactCache, key);
+    if (cached) return cached;
+
+    const lookupUrl = !org.email && mappedContactOnSite ? mappedContact.href : homepage.href;
+    let page;
+    try {
+        page = await loadWebsite(lookupUrl, signal);
+    } catch (error) {
+        if (lookupUrl === homepage.href || signal.aborted) throw error;
+        page = await loadWebsite(homepage.href, signal);
+    }
+    const { contact, bestEmail } = extractPageContacts(page.html, page.url,
+        lookupUrl === mappedContact?.href && page.url !== homepage.href || contactWords.test(readableText(new URL(page.url).pathname)));
+    const contactPage = mappedContact?.href || contact?.url || '';
+    let email = bestEmail;
+
+    if (!org.email && !mappedContact && contact?.follow && (!email || email.score < 14) && !signal.aborted) {
+        try {
+            const contactDoc = await loadWebsite(contact.url, signal);
+            const candidate = extractPageContacts(contactDoc.html, contactDoc.url, true).bestEmail;
+            if (candidate && (!email || candidate.score >= email.score)) email = candidate;
+        } catch {
+            // the homepage still gives us a link if the contact page won't load
+        }
+    }
+
+    const details = { email: email?.email || '', contactPage };
+    if (!signal.aborted) saveToCache(contactCache, key, details, 30, 500);
+    return details;
+}
+
+async function processContactPagesFast(organizations, signal) {
+    const jobs = new Map();
+    for (const org of organizations) {
+        if (!org.website || (org.email && org.contactPage)) continue;
+        const key = JSON.stringify([org.website, org.email, org.contactPage]);
+        if (!jobs.has(key)) jobs.set(key, []);
+        jobs.get(key).push(org);
+    }
+    if (!jobs.size) return;
+
+    const queue = jobs.values();
+    let finished = 0;
+    let failures = 0;
+    const updateStatus = () => {
+        elements.contactStatus.textContent = finished < jobs.size
+            ? `Checking websites for contact details (${finished} of ${jobs.size})…`
+            : failures ? 'Website checks finished. Some pages could not be reached.' : '';
+    };
+    updateStatus();
+
+    async function checkNextWebsite() {
+        for (const group of queue) {
+            if (signal.aborted) return;
+            try {
+                const details = await findWebsiteContact(group[0], signal);
+                if (signal.aborted) return;
+                for (const org of group) {
+                    if ((!org.email && details.email) || (!org.contactPage && details.contactPage)) {
+                        org.email ||= details.email;
+                        org.contactPage ||= details.contactPage;
+                        renderContactCell(org);
+                    }
+                }
+            } catch {
+                failures++;
+            }
+            if (signal.aborted) return;
+            finished++;
+            updateStatus();
+        }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(jobs.size, 5) }, checkNextWebsite));
+    if (!signal.aborted && currentSortColumn === 'contact') renderSortedResults();
+}
+const resultRows = new WeakMap();
+
+function displayResults(organizations) {
+    currentResults = organizations;
+    currentSortColumn = null;
+    currentSortDirection = 'asc';
+    updateSortIndicators();
+    elements.resultsCount.textContent = `${organizations.length} organization${organizations.length === 1 ? '' : 's'} found`;
+
+    if (!organizations.length) {
+        showError('No cultural organizations found in this area. Try a larger search radius or a different location.');
+        return;
+    }
+
+    elements.resultsTbody.replaceChildren(...organizations.map(createResultRow));
+    elements.tableContainer.style.display = 'block';
+    elements.downloadCsvBtn.disabled = false;
+}
+
+function createLink(url, label, external = false) {
+    const link = document.createElement('a');
+    link.href = url;
+    link.textContent = label;
+    link.className = 'table-link';
+    if (external) {
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+    }
+    return link;
+}
+
+function createResultRow(org) {
+    const row = document.createElement('tr');
+    const name = document.createElement('td');
+    name.textContent = org.name;
+    if (org.address) {
+        const address = document.createElement('span');
+        address.className = 'result-address';
+        address.textContent = org.address;
+        name.appendChild(address);
+    }
+
+    const website = document.createElement('td');
+    if (org.website) website.appendChild(createLink(org.website, 'Visit Website', true));
+    else website.textContent = '—';
+
+    const contact = document.createElement('td');
+    const type = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = `type-badge ${badgeClasses[org.type] || 'type-other'}`;
+    badge.textContent = org.type;
+    type.appendChild(badge);
+    row.append(name, website, contact, type);
+
+    resultRows.set(org, { row, contact });
+    renderContactCell(org);
+    return row;
+}
+
+function renderContactCell(org) {
+    const { contact } = resultRows.get(org);
+    const links = [];
+    if (org.email) links.push(createLink(`mailto:${encodeURIComponent(org.email).replace('%40', '@')}`, org.email));
+    if (org.contactPage) links.push(createLink(org.contactPage, 'Contact Page', true));
+    if (org.phone) {
+        const extension = /(?:ext\.?|x|#)\s*(\d+)$/i.exec(org.phone);
+        const number = org.phone.slice(0, extension?.index ?? org.phone.length).replace(/[^\d+]/g, '');
+        links.push(createLink(`tel:${number}${extension ? `;ext=${extension[1]}` : ''}`, org.phone));
+    }
+    contact.className = 'contact-links';
+    contact.replaceChildren(...(links.length ? links : ['—']));
 }
 
 function handleSort(column) {
-    if (currentSortColumn === column) {
-        currentSortDirection = currentSortDirection === 'asc' ? 'desc' : 'asc';
-    } else {
-        currentSortColumn = column;
-        currentSortDirection = 'asc';
-    }
-
-    renderSortedResults(column);
+    currentSortDirection = currentSortColumn === column && currentSortDirection === 'asc' ? 'desc' : 'asc';
+    currentSortColumn = column;
+    renderSortedResults();
 }
 
-function renderSortedResults(column) {
-    const sorted = [...currentResults].sort((a, b) => {
-        let aVal, bVal;
+function renderSortedResults() {
+    const sortValue = org => currentSortColumn === 'contact'
+        ? org.email || org.contactPage || org.phone
+        : org[currentSortColumn];
 
-        if (column === 'website') {
-            aVal = a.website ? '0' + a.website : '1';
-            bVal = b.website ? '0' + b.website : '1';
-        } else if (column === 'contact') {
-            if (a.email) {
-                aVal = '0' + a.email;
-            } else if (a.contactPage) {
-                aVal = '1' + a.contactPage;
-            } else if (a.phone) {
-                aVal = '2' + a.phone;
-            } else {
-                aVal = '3';
-            }
-
-            if (b.email) {
-                bVal = '0' + b.email;
-            } else if (b.contactPage) {
-                bVal = '1' + b.contactPage;
-            } else if (b.phone) {
-                bVal = '2' + b.phone;
-            } else {
-                bVal = '3';
-            }
-        } else {
-            aVal = String(a[column] || '');
-            bVal = String(b[column] || '');
-        }
-
-        const comparison = aVal.localeCompare(bVal);
-        return currentSortDirection === 'asc' ? comparison : -comparison;
+    currentResults.sort((a, b) => {
+        const first = sortValue(a);
+        const second = sortValue(b);
+        if (!first || !second) return Number(!first) - Number(!second);
+        return first.localeCompare(second) * (currentSortDirection === 'asc' ? 1 : -1);
     });
-
     updateSortIndicators();
-    updateTableBody(sorted);
-}
-
-function updateTableBody(organizations) {
-    elements.resultsTbody.innerHTML = '';
-    
-    organizations.forEach(org => {
-        const row = document.createElement('tr');
-        
-        const nameCell = document.createElement('td');
-        nameCell.textContent = org.name;
-        row.appendChild(nameCell);
-        
-        const websiteCell = document.createElement('td');
-        if (org.website) {
-            const link = document.createElement('a');
-            link.href = org.website.startsWith('http') ? org.website : `https://${org.website}`;
-            link.textContent = 'Visit Website';
-            link.className = 'table-link';
-            link.target = '_blank';
-            link.rel = 'noopener noreferrer';
-            websiteCell.appendChild(link);
-        } else {
-            websiteCell.textContent = '-';
-        }
-        row.appendChild(websiteCell);
-        
-        const contactCell = document.createElement('td');
-        if (org.email) {
-            const mailLink = document.createElement('a');
-            mailLink.href = `mailto:${org.email}`;
-            mailLink.textContent = org.email;
-            mailLink.className = 'table-link';
-            contactCell.appendChild(mailLink);
-        } else if (org.contactPage) {
-            const contactLink = document.createElement('a');
-            contactLink.href = org.contactPage;
-            contactLink.textContent = 'Contact Page';
-            contactLink.className = 'table-link';
-            contactLink.target = '_blank';
-            contactLink.rel = 'noopener noreferrer';
-            contactCell.appendChild(contactLink);
-            
-            // Add verified indicator
-            const verifiedIcon = document.createElement('i');
-            verifiedIcon.className = 'fas fa-check-circle';
-            verifiedIcon.style.color = '#10B981';
-            verifiedIcon.style.marginLeft = '4px';
-            verifiedIcon.style.fontSize = '0.8em';
-            verifiedIcon.title = 'Found on website';
-            contactCell.appendChild(verifiedIcon);
-        } else if (org.phone) {
-            const phoneLink = document.createElement('a');
-            phoneLink.href = `tel:${org.phone.replace(/[^\d+]/g, '')}`;
-            phoneLink.textContent = org.phone;
-            phoneLink.className = 'table-link';
-            contactCell.appendChild(phoneLink);
-        } else {
-            contactCell.textContent = '-';
-        }
-        row.appendChild(contactCell);
-        
-        const typeCell = document.createElement('td');
-        const badge = document.createElement('span');
-        badge.className = `type-badge ${getBadgeClass(org.type)}`;
-        badge.textContent = org.type;
-        typeCell.appendChild(badge);
-        row.appendChild(typeCell);
-        
-        elements.resultsTbody.appendChild(row);
-    });
-    
-    elements.resultsCount.textContent = `${organizations.length} organization${organizations.length !== 1 ? 's' : ''} found`;
-    currentResults = organizations;
+    elements.resultsTbody.replaceChildren(...currentResults.map(org => resultRows.get(org).row));
 }
 
 function updateSortIndicators() {
-    document.querySelectorAll('.sortable').forEach(header => {
-        const indicator = header.querySelector('.sort-indicator');
-        header.classList.remove('asc', 'desc');
-        
-        if (header.dataset.column === currentSortColumn) {
-            header.classList.add(currentSortDirection);
-            indicator.textContent = currentSortDirection === 'asc' ? '↑' : '↓';
-        } else {
-            indicator.textContent = '↕';
-        }
-    });
-}
-
-function resetSortIndicators() {
-    document.querySelectorAll('.sortable').forEach(header => {
-        header.classList.remove('asc', 'desc');
-        header.querySelector('.sort-indicator').textContent = '↕';
-    });
-    currentSortColumn = null;
-    currentSortDirection = 'asc';
+    for (const header of document.querySelectorAll('.sortable')) {
+        const active = header.dataset.column === currentSortColumn;
+        const direction = active ? currentSortDirection : '';
+        header.querySelector('.sort-indicator').textContent = direction === 'asc' ? '↑' : direction === 'desc' ? '↓' : '↕';
+        if (active) header.setAttribute('aria-sort', direction === 'asc' ? 'ascending' : 'descending');
+        else header.removeAttribute('aria-sort');
+    }
 }
 
 function downloadCsv() {
-    if (currentResults.length === 0) return;
-    
-    const headers = ['Organization Name', 'Website', 'Email', 'Phone', 'Contact Page', 'Type', 'Address'];
-    const rows = [headers.join(',')];
-    
-    currentResults.forEach(org => {
-        const row = [
-            escapeCsv(org.name),
-            escapeCsv(org.website),
-            escapeCsv(org.email),
-            escapeCsv(org.phone),
-            escapeCsv(org.contactPage),
-            escapeCsv(org.type),
-            escapeCsv(org.address)
-        ];
-        rows.push(row.join(','));
-    });
-    
-    const csv = rows.join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    
+    if (!currentResults.length) return;
+
+    const header = 'Organization Name,Website,Email,Phone,Contact Page,Type,Address';
+    const rows = currentResults.map(org =>
+        [org.name, org.website, org.email, org.phone, org.contactPage, org.type, org.address].map(escapeCsv).join(',')
+    );
+    const csv = [header, ...rows].join('\r\n');
+    const url = URL.createObjectURL(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = `cultural_organizations_${new Date().toISOString().split('T')[0]}.csv`;
+    link.download = `cultural_organizations_${new Date().toISOString().slice(0, 10)}.csv`;
     link.click();
-    
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function escapeCsv(value) {
-    if (!value) return '';
-    const str = String(value);
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-        return `"${str.replace(/"/g, '""')}"`;
-    }
-    return str;
+    let text = String(value ?? '');
+    // keep imported map data from being interpreted as spreadsheet formulas
+    if (/^\s*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text;
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
-function showLoading(message = 'Searching...') {
-    elements.resultsSection.style.display = 'block';
+function showLoading(message = 'Finding location…') {
     currentResults = [];
+    elements.resultsTbody.replaceChildren();
+    elements.resultsSection.style.display = 'block';
     elements.resultsCount.textContent = 'Searching…';
+    elements.resultsLocation.textContent = '';
+    elements.contactStatus.textContent = '';
     elements.downloadCsvBtn.disabled = true;
     elements.loadingContainer.style.display = 'flex';
     elements.tableContainer.style.display = 'none';
+    elements.errorMessage.style.display = 'none';
     elements.searchBtn.disabled = true;
-    elements.searchBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Searching...';
+    elements.searchBtn.innerHTML = '<i class="fas fa-spinner fa-spin" aria-hidden="true"></i> Searching…';
     updateLoadingMessage(message);
 }
 
 function hideLoading() {
     elements.loadingContainer.style.display = 'none';
     elements.searchBtn.disabled = false;
-    elements.searchBtn.innerHTML = '<i class="fas fa-search"></i> <span>Discover Cultural Partners</span>';
+    elements.searchBtn.innerHTML = '<i class="fas fa-search" aria-hidden="true"></i> <span>Discover Cultural Partners</span>';
 }
 
 function updateLoadingMessage(message) {
-    const loadingText = elements.loadingContainer?.querySelector('.loading-text');
-    if (loadingText) {
-        loadingText.textContent = message;
-    }
+    const loadingText = elements?.loadingContainer.querySelector('.loading-text');
+    if (loadingText) loadingText.textContent = message;
 }
 
 function showError(message) {
     elements.resultsSection.style.display = 'block';
-    if (currentResults.length === 0) elements.resultsCount.textContent = '0 organizations found';
-    const errorElement = elements.errorMessage;
-    if (errorElement) {
-        const messageSpan = errorElement.querySelector('span') || errorElement;
-        messageSpan.textContent = message;
-        errorElement.style.display = 'flex';
-    }
-}
-
-function hideError() {
-    if (elements.errorMessage) {
-        elements.errorMessage.style.display = 'none';
-    }
-}
-
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    if (!currentResults.length) elements.resultsCount.textContent = '0 organizations found';
+    elements.errorMessage.querySelector('span').textContent = message;
+    elements.errorMessage.style.display = 'flex';
 }
